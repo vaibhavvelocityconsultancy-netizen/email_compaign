@@ -192,7 +192,7 @@ class Command(BaseCommand):
 
         # Get active batches
         active_batches = Batch.objects.filter(
-            status=Batch.Status.ACTIVE,
+            status=Batch.Status.SENDING,
             sequence__channel=Channel.EMAIL,
         ).select_related("sequence")
         if batch_id is not None:
@@ -207,7 +207,7 @@ class Command(BaseCommand):
                         batch_id,
                     )
                     message = f"Batch {batch_id} does not exist."
-                elif requested_batch.status != Batch.Status.ACTIVE:
+                elif requested_batch.status != Batch.Status.SENDING:
                     logger.info(
                         "Skipping batch %s: campaign status is %s.",
                         batch_id,
@@ -215,7 +215,7 @@ class Command(BaseCommand):
                     )
                     message = (
                         f"Batch '{requested_batch.name}' is "
-                        f"{requested_batch.status}, not active."
+                        f"{requested_batch.status}, not sending."
                     )
                 else:
                     logger.info(
@@ -234,7 +234,7 @@ class Command(BaseCommand):
                         batch_id,
                     )
                     message = f"Batch {batch_id} does not exist."
-                elif requested_batch.status != Batch.Status.ACTIVE:
+                elif requested_batch.status != Batch.Status.SENDING:
                     logger.info(
                         "Skipping batch %s: campaign status is %s.",
                         batch_id,
@@ -242,7 +242,7 @@ class Command(BaseCommand):
                     )
                     message = (
                         f"Batch '{requested_batch.name}' is "
-                        f"{requested_batch.status}, not active."
+                        f"{requested_batch.status}, not sending."
                     )
                 else:
                     logger.info(
@@ -288,6 +288,15 @@ class Command(BaseCommand):
             )
 
             if not steps:
+                error = f"Batch '{batch.name}' has no sequence steps."
+                batch.transition_to(
+                    Batch.Status.FAILED,
+                    reason="Campaign sequence has no steps",
+                    error=error,
+                    failed_at=timezone.now(),
+                    completed_at=timezone.now(),
+                    last_error=error,
+                )
                 logger.warning(
                     "event=campaign.skipped campaign_id=%s reason=sequence_has_no_steps sequence_id=%s",
                     batch.pk,
@@ -314,6 +323,15 @@ class Command(BaseCommand):
             if batch_lead_id is not None:
                 batch_leads = batch_leads.filter(pk=batch_lead_id)
             if not batch_leads.exists():
+                error = "No recipients were enrolled in this campaign."
+                batch.transition_to(
+                    Batch.Status.FAILED,
+                    reason="Campaign has no recipient records",
+                    error=error,
+                    failed_at=timezone.now(),
+                    completed_at=timezone.now(),
+                    last_error=error,
+                )
                 logger.warning(
                     "event=campaign.skipped campaign_id=%s reason=no_recipient_records",
                     batch.pk,
@@ -379,6 +397,13 @@ class Command(BaseCommand):
                             batch_lead.lead_id,
                         )
                         continue
+                    if batch_lead.failed:
+                        logger.info(
+                            "SKIP batch %s lead %s: recipient failure awaits explicit retry.",
+                            batch.pk,
+                            batch_lead.lead_id,
+                        )
+                        continue
 
                     if not batch_lead.email:
                         logger.warning(
@@ -391,6 +416,9 @@ class Command(BaseCommand):
                                 f"SKIP lead {batch_lead.lead_id}: no recipient email is available."
                             )
                         )
+                        batch_lead.failed = True
+                        batch_lead.last_error = "No recipient email is available."
+                        batch_lead.save(update_fields=["failed", "last_error"])
                         continue
 
                     if batch_lead.unsubscribed or is_email_suppressed(
@@ -981,6 +1009,9 @@ class Command(BaseCommand):
                     )
 
                 except Exception as e:
+                    batch_lead.failed = True
+                    batch_lead.last_error = str(e)
+                    batch_lead.save(update_fields=["failed", "last_error"])
                     Lead.objects.filter(pk=batch_lead.lead_id).update(status="FAILED")
                     logger.exception(
                         "event=email_send.failed campaign_id=%s lead_id=%s step=%s",
@@ -1009,3 +1040,6 @@ class Command(BaseCommand):
                             f"Failed {batch_lead.email}: {e}"
                         )
                     )
+
+            batch.refresh_from_db()
+            batch.finalize_if_recipients_done()

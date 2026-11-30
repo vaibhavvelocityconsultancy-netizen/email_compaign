@@ -417,9 +417,13 @@ class SequenceStep(models.Model):
 
 class Batch(TenantOwnedModel):
     class Status(models.TextChoices):
-        ACTIVE = "active", "Active"
+        DRAFT = "draft", "Draft"
+        SCHEDULED = "scheduled", "Scheduled"
+        SENDING = "sending", "Sending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
         PAUSED = "paused", "Paused"
-        COMPLETED = "completed", "Completed"
         INACTIVE = "inactive", "Inactive"
 
     name = models.CharField(max_length=255)
@@ -440,12 +444,113 @@ class Batch(TenantOwnedModel):
     reply_to_email = models.EmailField(blank=True)
     # created_by = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True)
     status = models.CharField(
-        max_length=20, choices=Status.choices, default=Status.ACTIVE
+        max_length=20, choices=Status.choices, default=Status.DRAFT
     )
+    scheduled_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    failed_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True)
+    paused_from_status = models.CharField(max_length=20, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    def record_status_change(self, previous_status, reason="", error="", actor=None):
+        return BatchStatusHistory.objects.create(
+            batch=self,
+            previous_status=previous_status or "",
+            status=self.status,
+            reason=reason,
+            error=error,
+            changed_by=actor if getattr(actor, "pk", None) else None,
+        )
+
+    def transition_to(self, new_status, *, reason="", error="", actor=None, **updates):
+        previous_status = self.status
+        changed_fields = []
+        for field, value in updates.items():
+            if getattr(self, field) != value:
+                setattr(self, field, value)
+                changed_fields.append(field)
+        if previous_status != new_status:
+            self.status = new_status
+            changed_fields.append("status")
+        if changed_fields:
+            self.save(update_fields=changed_fields)
+        if previous_status != new_status:
+            self.record_status_change(previous_status, reason, error, actor)
+        return previous_status != new_status
+
+    def finalize_if_recipients_done(self):
+        if self.status != self.Status.SENDING:
+            return False
+        recipients = list(self.batch_leads.all())
+        if not recipients:
+            error = "No recipients were enrolled in this campaign."
+            self.transition_to(
+                self.Status.FAILED,
+                reason="Campaign has no recipient records",
+                error=error,
+                failed_at=timezone.now(),
+                completed_at=timezone.now(),
+                last_error=error,
+            )
+            return True
+        if not all(
+            item.completed or item.failed or item.replied or item.unsubscribed
+            for item in recipients
+        ):
+            return False
+        failures = [item for item in recipients if item.failed]
+        completed_at = timezone.now()
+        if failures:
+            error = "\n".join(
+                f"Lead {item.lead_id}: {item.last_error}" for item in failures
+            )
+            self.transition_to(
+                self.Status.FAILED,
+                reason="Campaign completed with recipient failures",
+                error=error,
+                failed_at=completed_at,
+                completed_at=completed_at,
+                last_error=error,
+            )
+        else:
+            self.transition_to(
+                self.Status.SENT,
+                reason="All campaign recipients completed",
+                completed_at=completed_at,
+                last_error="",
+            )
+        return True
 
     def __str__(self):
         return self.name
+
+
+# Backward compatibility for code that used the former ACTIVE status name.
+Batch.Status.ACTIVE = Batch.Status.SENDING
+
+
+class BatchStatusHistory(models.Model):
+    batch = models.ForeignKey(
+        Batch, on_delete=models.CASCADE, related_name="status_history"
+    )
+    previous_status = models.CharField(max_length=20, blank=True)
+    status = models.CharField(max_length=20, choices=Batch.Status.choices)
+    reason = models.CharField(max_length=255, blank=True)
+    error = models.TextField(blank=True)
+    changed_at = models.DateTimeField(auto_now_add=True)
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="campaign_status_changes",
+    )
+
+    class Meta:
+        ordering = ["changed_at", "pk"]
 
 
 class EmailCampaignSettings(TenantOwnedModel):
@@ -492,6 +597,8 @@ class BatchLead(models.Model):
     unsubscribed = models.BooleanField(default=False)
     unsubscribed_at = models.DateTimeField(null=True, blank=True)
     completed = models.BooleanField(default=False)
+    failed = models.BooleanField(default=False)
+    last_error = models.TextField(blank=True)
     last_email_sent_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

@@ -2268,6 +2268,8 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             batch.batch_leads.count(),
         )
         self._automatic_email_result = None
+        if batch.status != Batch.Status.SENDING:
+            return
         transaction.on_commit(
             lambda batch_id=batch.pk: setattr(
                 self,
@@ -2277,6 +2279,7 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        previous_status = serializer.instance.status
         batch = serializer.save()
         email_campaign_logger.info(
             "event=campaign.updated actor_id=%s campaign_id=%s fields=%s",
@@ -2284,6 +2287,10 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             batch.pk,
             ",".join(sorted(serializer.validated_data)),
         )
+        if batch.status == Batch.Status.SENDING and previous_status != Batch.Status.SENDING:
+            transaction.on_commit(
+                lambda batch_id=batch.pk: self._process_immediate_email_campaign(batch_id)
+            )
 
     @transaction.atomic
     def perform_destroy(self, instance):
@@ -2295,8 +2302,11 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             restore_fields=("status",),
             restore_values={"status": Batch.Status.PAUSED},
         )
-        instance.status = Batch.Status.INACTIVE
-        instance.save(update_fields=["status"])
+        instance.transition_to(
+            Batch.Status.INACTIVE,
+            reason="Campaign deleted",
+            actor=self.request.user,
+        )
         email_campaign_logger.info(
             "event=campaign.inactivated actor_id=%s campaign_id=%s",
             _campaign_actor_id(self.request),
@@ -2316,7 +2326,7 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             batch = (
                 Batch.objects.select_related("sequence")
                 .prefetch_related("sequence__steps")
-                .get(pk=batch_id, status=Batch.Status.ACTIVE)
+                .get(pk=batch_id, status=Batch.Status.SENDING)
             )
         except Batch.DoesNotExist:
             logger.warning(
@@ -2325,7 +2335,7 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             )
             return None
 
-        if batch.status != Batch.Status.ACTIVE:
+        if batch.status != Batch.Status.SENDING:
             logger.info(
                 "Skipping immediate processing for batch %s: status is %s.",
                 batch.pk,
@@ -2371,14 +2381,30 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
                 batch_id=batch.pk,
                 stdout=output,
             )
-        except Exception:
+        except Exception as error:
+            batch = Batch.objects.filter(pk=batch_id).first()
+            if batch and batch.status == Batch.Status.SENDING:
+                batch.batch_leads.filter(
+                    completed=False,
+                    failed=False,
+                    replied=False,
+                    unsubscribed=False,
+                ).update(failed=True, last_error=str(error))
+                batch.transition_to(
+                    Batch.Status.FAILED,
+                    reason="Campaign execution failed",
+                    error=str(error),
+                    failed_at=timezone.now(),
+                    completed_at=timezone.now(),
+                    last_error=str(error),
+                )
             email_campaign_logger.exception(
                 "event=automatic_email_processing.failed campaign_id=%s",
-                batch.pk,
+                batch_id,
             )
             logger.exception(
                 "Immediate email campaign processing failed for batch %s.",
-                batch.pk,
+                batch_id,
             )
             raise
 
@@ -2400,9 +2426,13 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     def _send_now(self, batch, template_id=None, enquiry_date=None, batch_lead=None):
-        if batch.status != Batch.Status.ACTIVE:
+        if batch.status not in {
+            Batch.Status.DRAFT,
+            Batch.Status.SCHEDULED,
+            Batch.Status.SENDING,
+        }:
             return Response(
-                {"detail": "Resume this campaign before sending email."},
+                {"detail": "This campaign cannot be sent in its current status."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         if batch.sequence_id and batch.sequence.channel != Channel.EMAIL:
@@ -2429,6 +2459,27 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
                 {"detail": "Choose an email template before sending."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not batch.sequence_id and template is not None:
+            sequence = Sequence.objects.create(
+                name=f"{batch.name} - One-time email",
+                channel=Channel.EMAIL,
+                is_auto_generated=True,
+                tenant_id=batch.tenant_id,
+            )
+            SequenceStep.objects.create(
+                sequence=sequence,
+                step_number=1,
+                template=template,
+            )
+            batch.sequence = sequence
+            batch.save(update_fields=["sequence"])
+        batch.transition_to(
+            Batch.Status.SENDING,
+            reason="Campaign sent now by user",
+            actor=self.request.user,
+            scheduled_at=None,
+            started_at=batch.started_at or timezone.now(),
+        )
         output = StringIO()
         command_options = {"batch_id": batch.pk, "force": True, "stdout": output}
         if template is not None:
@@ -2439,7 +2490,22 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             command_options["batch_lead_id"] = batch_lead.pk
         try:
             call_command("process_email_campaign", **command_options)
-        except Exception:
+        except Exception as error:
+            batch.batch_leads.filter(
+                completed=False,
+                failed=False,
+                replied=False,
+                unsubscribed=False,
+            ).update(failed=True, last_error=str(error))
+            batch.transition_to(
+                Batch.Status.FAILED,
+                reason="Campaign execution failed",
+                error=str(error),
+                failed_at=timezone.now(),
+                completed_at=timezone.now(),
+                last_error=str(error),
+                actor=self.request.user,
+            )
             email_campaign_logger.exception(
                 "event=email_send.failed actor_id=%s campaign_id=%s lead_id=%s",
                 _campaign_actor_id(self.request),
@@ -2518,11 +2584,79 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
         batch_lead = get_object_or_404(batch.batch_leads, lead_id=lead_id)
         return self._send_now(batch, batch_lead=batch_lead)
 
+    @action(detail=True, methods=["post"], url_path="cancel")
+    def cancel_batch(self, request, pk=None):
+        batch = self.get_object()
+        if batch.status not in {Batch.Status.DRAFT, Batch.Status.SCHEDULED}:
+            return Response(
+                {"detail": "Only a draft or scheduled campaign can be cancelled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        batch.transition_to(
+            Batch.Status.CANCELLED,
+            reason="Campaign cancelled by user",
+            actor=request.user,
+            cancelled_at=timezone.now(),
+        )
+        return Response(BatchSerializer(batch, context={"request": request}).data)
+
+    @action(detail=True, methods=["post"], url_path="retry")
+    def retry_batch(self, request, pk=None):
+        batch = self.get_object()
+        if batch.status != Batch.Status.FAILED:
+            return Response(
+                {"detail": "Only a failed campaign can be retried."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        failed_leads = batch.batch_leads.filter(failed=True)
+        if not failed_leads.exists():
+            return Response(
+                {"detail": "There are no failed recipients to retry."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        failed_leads.update(failed=False, last_error="")
+        batch.transition_to(
+            Batch.Status.SENDING,
+            reason="Failed recipients retried by user",
+            actor=request.user,
+        )
+        output = StringIO()
+        try:
+            call_command("process_email_campaign", batch_id=batch.pk, stdout=output)
+        except Exception as error:
+            batch.transition_to(
+                Batch.Status.FAILED,
+                reason="Campaign retry failed",
+                error=str(error),
+                actor=request.user,
+                failed_at=timezone.now(),
+                last_error=str(error),
+            )
+            raise
+        batch.refresh_from_db()
+        return Response(
+            {
+                "status": batch.status,
+                "sent": output.getvalue().count("Sent to "),
+                "failed": output.getvalue().count("Failed "),
+            }
+        )
+
     @action(detail=True, methods=["patch"], url_path="pause", url_name="pause")
     def pause_batch(self, request, pk=None):
         batch = self.get_object()
-        batch.status = Batch.Status.PAUSED
-        batch.save()
+        if batch.status not in {Batch.Status.SENDING, Batch.Status.SCHEDULED}:
+            return Response(
+                {"detail": "Only a sending or scheduled campaign can be paused."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        resume_to = batch.status
+        batch.transition_to(
+            Batch.Status.PAUSED,
+            reason="Campaign paused by user",
+            actor=request.user,
+            paused_from_status=resume_to,
+        )
         email_campaign_logger.info(
             "event=campaign.paused actor_id=%s campaign_id=%s",
             _campaign_actor_id(request),
@@ -2533,19 +2667,30 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["patch"], url_path="resume")
     def resume(self, request, pk=None):
         batch = self.get_object()
-        batch.status = Batch.Status.ACTIVE
-        batch.save(update_fields=["status"])
+        if batch.status != Batch.Status.PAUSED:
+            return Response(
+                {"detail": "Only a paused campaign can be resumed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        resume_to = batch.paused_from_status or Batch.Status.SENDING
+        batch.transition_to(
+            resume_to,
+            reason="Campaign resumed by user",
+            actor=request.user,
+            paused_from_status="",
+        )
         email_campaign_logger.info(
             "event=campaign.resumed actor_id=%s campaign_id=%s",
             _campaign_actor_id(request),
             batch.pk,
         )
         automatic_email_result = []
-        transaction.on_commit(
-            lambda batch_id=batch.pk: automatic_email_result.append(
-                self._process_immediate_email_campaign(batch_id)
+        if resume_to == Batch.Status.SENDING:
+            transaction.on_commit(
+                lambda batch_id=batch.pk: automatic_email_result.append(
+                    self._process_immediate_email_campaign(batch_id)
+                )
             )
-        )
         response_data = {"status": batch.status}
         if automatic_email_result and automatic_email_result[0] is not None:
             response_data["automatic_email"] = automatic_email_result[0]

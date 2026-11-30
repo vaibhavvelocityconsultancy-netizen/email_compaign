@@ -1,4 +1,5 @@
 import re
+from datetime import timedelta
 
 from django.db import transaction
 from django.utils import timezone
@@ -6,6 +7,7 @@ from rest_framework import serializers
 from .models import (
     Batch,
     BatchLead,
+    BatchStatusHistory,
     Channel,
     City,
     Company,
@@ -690,7 +692,32 @@ class SequenceSerializer(TenantScopedModelSerializer):
         return sequence
 
 
+class BatchStatusHistorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BatchStatusHistory
+        fields = [
+            "previous_status",
+            "status",
+            "reason",
+            "error",
+            "changed_at",
+            "changed_by",
+        ]
+
+
 class BatchSerializer(TenantScopedModelSerializer):
+    schedule_type = serializers.ChoiceField(
+        choices=("now", "at", "delay"), write_only=True, required=False
+    )
+    scheduled_for = serializers.DateTimeField(
+        write_only=True, required=False, allow_null=True
+    )
+    delay_duration = serializers.IntegerField(
+        write_only=True, required=False, allow_null=True, min_value=1
+    )
+    delay_unit = serializers.ChoiceField(
+        choices=("hours", "days"), write_only=True, required=False
+    )
     lead_ids = serializers.PrimaryKeyRelatedField(
         queryset=Lead.objects.all(),
         many=True,
@@ -713,6 +740,7 @@ class BatchSerializer(TenantScopedModelSerializer):
         read_only=True,
         default=False,
     )
+    status_history = BatchStatusHistorySerializer(many=True, read_only=True)
 
     class Meta:
         model = Batch
@@ -728,14 +756,156 @@ class BatchSerializer(TenantScopedModelSerializer):
             "reply_to_email",
             "lead_ids",
             "status",
+            "scheduled_at",
+            "started_at",
+            "completed_at",
+            "cancelled_at",
+            "failed_at",
+            "last_error",
+            "status_history",
+            "schedule_type",
+            "scheduled_for",
+            "delay_duration",
+            "delay_unit",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at", "reply_to_email"]
+        read_only_fields = [
+            "id", "created_at", "reply_to_email", "status", "scheduled_at", "started_at",
+            "completed_at", "cancelled_at", "failed_at", "last_error", "status_history",
+        ]
 
     def get_category_name(self, instance):
         return instance.category.name if instance.category else ""
 
     def validate(self, attrs):
+        schedule_fields = {
+            "schedule_type", "scheduled_for", "delay_duration", "delay_unit"
+        }
+        if self.instance is not None:
+            if self.instance.status not in {
+                Batch.Status.DRAFT,
+                Batch.Status.SCHEDULED,
+            } and attrs:
+                raise serializers.ValidationError(
+                    {"status": "Campaigns cannot be edited after sending starts."}
+                )
+            if schedule_fields.intersection(attrs):
+                schedule_type = attrs.get("schedule_type")
+                scheduled_for = attrs.get("scheduled_for")
+                delay_duration = attrs.get("delay_duration")
+                delay_unit = attrs.get("delay_unit")
+                if schedule_type == "now":
+                    if scheduled_for is not None or delay_duration is not None or delay_unit:
+                        raise serializers.ValidationError(
+                            {"schedule_type": "Send now cannot include a date or delay."}
+                        )
+                    if not self.instance.sequence_id and not attrs.get("sequence"):
+                        raise serializers.ValidationError(
+                            {"sequence": "Choose a sequence before sending this campaign."}
+                        )
+                    attrs["scheduled_at"] = None
+                    attrs["status"] = Batch.Status.SENDING
+                    attrs["started_at"] = self.instance.started_at or timezone.now()
+                elif schedule_type == "at":
+                    if scheduled_for is None:
+                        raise serializers.ValidationError(
+                            {"scheduled_for": "Choose a future date and time."}
+                        )
+                    if delay_duration is not None or delay_unit:
+                        raise serializers.ValidationError(
+                            {"schedule_type": "Choose a date and time or a delay, not both."}
+                        )
+                    if scheduled_for <= timezone.now():
+                        raise serializers.ValidationError(
+                            {"scheduled_for": "The scheduled time must be in the future."}
+                        )
+                    attrs["scheduled_at"] = scheduled_for
+                    attrs["status"] = Batch.Status.SCHEDULED
+                elif schedule_type == "delay":
+                    if scheduled_for is not None:
+                        raise serializers.ValidationError(
+                            {"schedule_type": "Choose a delay or a date and time, not both."}
+                        )
+                    if delay_duration is None or not delay_unit:
+                        raise serializers.ValidationError(
+                            {"delay_duration": "Enter a delay and choose hours or days."}
+                        )
+                    try:
+                        delta = (
+                            timedelta(hours=delay_duration)
+                            if delay_unit == "hours"
+                            else timedelta(days=delay_duration)
+                        )
+                        attrs["scheduled_at"] = timezone.now() + delta
+                    except OverflowError:
+                        raise serializers.ValidationError(
+                            {"delay_duration": "The delay is too large to schedule."}
+                        )
+                    attrs["status"] = Batch.Status.SCHEDULED
+                else:
+                    raise serializers.ValidationError(
+                        {"schedule_type": "Choose a valid scheduling method."}
+                    )
+                if schedule_type in {"at", "delay"} and not (
+                    self.instance.sequence_id or attrs.get("sequence")
+                ):
+                    raise serializers.ValidationError(
+                        {"sequence": "Choose a sequence before scheduling this campaign."}
+                    )
+        else:
+            schedule_type = attrs.get("schedule_type", "now")
+            scheduled_for = attrs.get("scheduled_for")
+            delay_duration = attrs.get("delay_duration")
+            delay_unit = attrs.get("delay_unit")
+
+            if schedule_type == "now":
+                if scheduled_for is not None or delay_duration is not None or delay_unit:
+                    raise serializers.ValidationError(
+                        {"schedule_type": "Send now cannot include a date or delay."}
+                    )
+                attrs["scheduled_at"] = None
+            elif schedule_type == "at":
+                if scheduled_for is None:
+                    raise serializers.ValidationError(
+                        {"scheduled_for": "Choose a future date and time."}
+                    )
+                if delay_duration is not None or delay_unit:
+                    raise serializers.ValidationError(
+                        {"schedule_type": "Choose a date and time or a delay, not both."}
+                    )
+                if scheduled_for <= timezone.now():
+                    raise serializers.ValidationError(
+                        {"scheduled_for": "The scheduled time must be in the future."}
+                    )
+                attrs["scheduled_at"] = scheduled_for
+            else:
+                if scheduled_for is not None:
+                    raise serializers.ValidationError(
+                        {"schedule_type": "Choose a delay or a date and time, not both."}
+                    )
+                if delay_duration is None or not delay_unit:
+                    raise serializers.ValidationError(
+                        {"delay_duration": "Enter a delay and choose hours or days."}
+                    )
+                try:
+                    delta = (
+                        timedelta(hours=delay_duration)
+                        if delay_unit == "hours"
+                        else timedelta(days=delay_duration)
+                    )
+                    attrs["scheduled_at"] = timezone.now() + delta
+                except OverflowError:
+                    raise serializers.ValidationError(
+                        {"delay_duration": "The delay is too large to schedule."}
+                    )
+
+            if attrs.get("scheduled_at") and not (
+                attrs.get("sequence") or attrs.get("template")
+            ):
+                raise serializers.ValidationError(
+                    {"sequence": "Choose a sequence or email template before scheduling."}
+                )
+
         template = attrs.get("template")
         if self.instance is None and template is not None:
             if attrs.get("sequence"):
@@ -789,6 +959,18 @@ class BatchSerializer(TenantScopedModelSerializer):
     def create(self, validated_data):
         leads = validated_data.pop("lead_ids", [])
         template = validated_data.pop("template", None)
+        validated_data.pop("schedule_type", None)
+        validated_data.pop("scheduled_for", None)
+        validated_data.pop("delay_duration", None)
+        validated_data.pop("delay_unit", None)
+        if validated_data.get("scheduled_at"):
+            validated_data["status"] = Batch.Status.SCHEDULED
+            validated_data["started_at"] = None
+        elif template is not None or validated_data.get("sequence"):
+            validated_data["status"] = Batch.Status.SENDING
+            validated_data["started_at"] = timezone.now()
+        else:
+            validated_data["status"] = Batch.Status.DRAFT
         if template is not None and not validated_data.get("sequence"):
             sequence = Sequence.objects.create(
                 name=f"{validated_data['name']} - One-time email",
@@ -803,6 +985,19 @@ class BatchSerializer(TenantScopedModelSerializer):
             )
             validated_data["sequence"] = sequence
         batch = super().create(validated_data)
+        batch.record_status_change(
+            "",
+            reason=(
+                "Campaign scheduled"
+                if batch.status == Batch.Status.SCHEDULED
+                else "Campaign created for sending"
+                if batch.status == Batch.Status.SENDING
+                else "Campaign saved as draft"
+            ),
+            actor=self.context.get("request").user
+            if self.context.get("request")
+            else None,
+        )
         BatchLead.objects.bulk_create(self._make_batch_leads(batch, leads))
         return batch
 
@@ -810,7 +1005,29 @@ class BatchSerializer(TenantScopedModelSerializer):
     def update(self, instance, validated_data):
         validated_data.pop("template", None)
         leads = validated_data.pop("lead_ids", None)
+        schedule_type = validated_data.pop("schedule_type", None)
+        validated_data.pop("scheduled_for", None)
+        validated_data.pop("delay_duration", None)
+        validated_data.pop("delay_unit", None)
+        previous_status = instance.status
+        previous_scheduled_at = instance.scheduled_at
         batch = super().update(instance, validated_data)
+        if schedule_type is not None and (
+            previous_status != batch.status
+            or previous_scheduled_at != batch.scheduled_at
+        ):
+            reason = (
+                "Campaign rescheduled"
+                if batch.status == Batch.Status.SCHEDULED
+                else "Campaign scheduled to send now"
+            )
+            batch.record_status_change(
+                previous_status,
+                reason=reason,
+                actor=self.context.get("request").user
+                if self.context.get("request")
+                else None,
+            )
         if leads is not None:
             existing_ids = set(batch.batch_leads.values_list("lead_id", flat=True))
             BatchLead.objects.bulk_create(
@@ -866,9 +1083,11 @@ class BatchLeadSerializer(TenantScopedModelSerializer):
             "unsubscribed",
             "unsubscribed_at",
             "completed",
+            "failed",
+            "last_error",
             "last_email_sent_at",
         ]
-        read_only_fields = ["id", "unsubscribed", "unsubscribed_at"]
+        read_only_fields = ["id", "unsubscribed", "unsubscribed_at", "failed", "last_error"]
 
 
 class MessageLogSerializer(TenantScopedModelSerializer):

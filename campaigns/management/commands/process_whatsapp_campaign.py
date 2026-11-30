@@ -14,11 +14,31 @@ from campaigns.models import Batch, Channel, MessageLog, MessageTemplate
 class Command(BaseCommand):
     help = "Send scheduled WhatsApp campaign messages through the Meta Cloud API"
 
+    def add_arguments(self, parser):
+        parser.add_argument("--batch-id", type=int)
+
     def handle(self, *args, **kwargs):
+        batch_id = kwargs.get("batch_id")
         access_token = getattr(settings, "WHATSAPP_ACCESS_TOKEN", "")
         phone_number_id = getattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "")
         api_version = getattr(settings, "WHATSAPP_API_VERSION", "v23.0")
         if not access_token or not phone_number_id:
+            error = "WhatsApp campaign credentials are not configured."
+            batches_without_credentials = Batch.objects.filter(
+                status=Batch.Status.SENDING,
+                sequence__channel=Channel.WHATSAPP,
+            )
+            if batch_id is not None:
+                batches_without_credentials = batches_without_credentials.filter(pk=batch_id)
+            for batch in batches_without_credentials:
+                batch.transition_to(
+                    Batch.Status.FAILED,
+                    reason="WhatsApp credentials are missing",
+                    error=error,
+                    failed_at=timezone.now(),
+                    completed_at=timezone.now(),
+                    last_error=error,
+                )
             self.stdout.write(
                 self.style.ERROR(
                     "WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID must be configured."
@@ -27,9 +47,11 @@ class Command(BaseCommand):
             return
 
         batches = Batch.objects.filter(
-            status=Batch.Status.ACTIVE,
+            status=Batch.Status.SENDING,
             sequence__channel=Channel.WHATSAPP,
         ).select_related("sequence")
+        if batch_id is not None:
+            batches = batches.filter(pk=batch_id)
         if not batches.exists():
             self.stdout.write(self.style.WARNING("No active WhatsApp batches found."))
             return
@@ -39,6 +61,15 @@ class Command(BaseCommand):
                 batch.sequence.steps.select_related("template").order_by("step_number")
             )
             if not steps:
+                error = f"Batch '{batch.name}' has no sequence steps."
+                batch.transition_to(
+                    Batch.Status.FAILED,
+                    reason="Campaign sequence has no steps",
+                    error=error,
+                    failed_at=timezone.now(),
+                    completed_at=timezone.now(),
+                    last_error=error,
+                )
                 self.stdout.write(
                     self.style.WARNING(f"Batch '{batch.name}' has no sequence steps.")
                 )
@@ -48,14 +79,21 @@ class Command(BaseCommand):
                 replied=False,
                 unsubscribed=False,
                 completed=False,
+                failed=False,
             )
             for batch_lead in batch_leads:
                 if not getattr(batch_lead.lead, "whatsapp_opt_in", False):
+                    batch_lead.failed = True
+                    batch_lead.last_error = "WhatsApp opt-in is missing."
+                    batch_lead.save(update_fields=["failed", "last_error"])
                     self.stdout.write(
                         f"Skipping lead {batch_lead.lead_id}: WhatsApp opt-in is missing."
                     )
                     continue
                 if not re.fullmatch(r"\+?[1-9]\d{1,14}", batch_lead.phone):
+                    batch_lead.failed = True
+                    batch_lead.last_error = "Phone number must be E.164 formatted."
+                    batch_lead.save(update_fields=["failed", "last_error"])
                     self.stdout.write(
                         f"Skipping lead {batch_lead.lead_id}: phone number must be E.164 formatted."
                     )
@@ -70,6 +108,9 @@ class Command(BaseCommand):
                 step = steps[step_index]
                 template = step.template
                 if not self._template_is_sendable(template):
+                    batch_lead.failed = True
+                    batch_lead.last_error = "An approved WhatsApp template is required."
+                    batch_lead.save(update_fields=["failed", "last_error"])
                     self.stdout.write(
                         self.style.WARNING(
                             f"Skipping step {step.step_number} in '{batch.name}': "
@@ -122,6 +163,8 @@ class Command(BaseCommand):
                     api_version=api_version,
                     step_count=len(steps),
                 )
+            batch.refresh_from_db()
+            batch.finalize_if_recipients_done()
 
     def _send_step(
         self,
@@ -205,6 +248,9 @@ class Command(BaseCommand):
             KeyError,
             OSError,
         ) as error:
+            batch_lead.failed = True
+            batch_lead.last_error = str(error)
+            batch_lead.save(update_fields=["failed", "last_error"])
             MessageLog.objects.create(
                 **log_data,
                 status=MessageLog.Status.FAILED,
