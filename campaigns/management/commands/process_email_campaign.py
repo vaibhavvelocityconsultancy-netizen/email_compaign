@@ -570,6 +570,7 @@ class Command(BaseCommand):
                         else ""
                     )
                     contact_name = lead.contact.name if lead.contact else ""
+                    company_details = lead.company.details if lead.company else ""
                     enquiry_for = lead.get_enquiry_for_display()
                     lead_enquiry_date = enquiry_date or (
                         lead.enquiry_date.isoformat() if lead.enquiry_date else ""
@@ -591,6 +592,7 @@ class Command(BaseCommand):
                         "{{company_name}}",
                         company_name
                     )
+                    subject = subject.replace("{{company_details}}", company_details)
 
                     subject = subject.replace("{{city}}", city_name)
                     subject = subject.replace("{{state}}", state_name)
@@ -626,6 +628,7 @@ class Command(BaseCommand):
                         "{{company_name}}",
                         company_name
                     )
+                    body = body.replace("{{company_details}}", company_details)
 
                     body = body.replace("{{city}}", city_name)
                     body = body.replace("{{state}}", state_name)

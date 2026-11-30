@@ -66,6 +66,7 @@ class Company(TenantOwnedModel):
         "Country", on_delete=models.CASCADE, null=True, blank=True
     )
     gst_number = models.CharField(max_length=50, blank=True)
+    details = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -116,6 +116,7 @@ class CompanySerializer(TenantScopedModelSerializer):
             "country",
             "country_name",
             "gst_number",
+            "details",
             "is_active",
             "contacts_count",
             "created_at",
@@ -203,6 +204,7 @@ class LeadSerializer(TenantScopedModelSerializer):
     company_gst_number = serializers.CharField(
         write_only=True, required=False, allow_blank=True, max_length=50
     )
+    company_details = serializers.CharField(write_only=True, required=False, allow_blank=True)
     contact_name = serializers.CharField(
         write_only=True, required=False, allow_blank=True, max_length=100
     )
@@ -230,6 +232,7 @@ class LeadSerializer(TenantScopedModelSerializer):
             "company_pincode",
             "company_country",
             "company_gst_number",
+            "company_details",
             "contact_name",
             "contact_designation",
             "contact_mobile",
@@ -274,6 +277,7 @@ class LeadSerializer(TenantScopedModelSerializer):
                 "company_pincode": company.pincode if company else "",
                 "company_country": company.country.name if company and company.country else "India",
                 "company_gst_number": company.gst_number if company else "",
+                "company_details": company.details if company else "",
                 "contact_name": contact.name if contact else instance.name,
                 "contact_designation": contact.designation if contact else "",
                 "contact_mobile": contact.phone if contact else instance.phone,
@@ -365,6 +369,7 @@ class LeadSerializer(TenantScopedModelSerializer):
         company_address = validated_data.pop("company_address", "")
         company_pincode = validated_data.pop("company_pincode", "")
         company_gst_number = validated_data.pop("company_gst_number", "")
+        company_details = validated_data.pop("company_details", "")
         company_country = validated_data.pop("company_country", "India")
         company_state = validated_data.pop("company_state", "")
         company_city = validated_data.pop("company_city", "")
@@ -376,6 +381,7 @@ class LeadSerializer(TenantScopedModelSerializer):
             "address": company_address,
             "pincode": company_pincode,
             "gst_number": company_gst_number,
+            "details": company_details,
         }
 
         country = self._resolve_master(

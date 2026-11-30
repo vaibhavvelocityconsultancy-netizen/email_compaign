@@ -701,6 +701,7 @@ class LeadCSVImportView(APIView):
                     "company_pincode": (row.get("company_pincode") or "").strip(),
                     "company_country": (row.get("company_country") or "India").strip(),
                     "company_gst_number": (row.get("company_gst_number") or "").strip(),
+                    "company_details": (row.get("company_details") or "").strip(),
                     "contact_name": (row.get("contact_name") or "").strip(),
                     "contact_designation": (
                         row.get("contact_designation") or ""
@@ -971,6 +972,7 @@ class LeadBulkUpdateView(APIView):
         "company_pincode",
         "company_country",
         "company_gst_number",
+        "company_details",
         "contact_name",
         "contact_designation",
         "contact_mobile",
@@ -1041,6 +1043,7 @@ class LeadBulkUpdateView(APIView):
                     company.country.name if company and company.country else "India"
                 ),
                 "company_gst_number": company.gst_number if company else "",
+                "company_details": company.details if company else "",
                 "contact_name": contact.name if contact else lead.name,
                 "contact_designation": contact.designation if contact else "",
                 "contact_mobile": contact.phone if contact else lead.phone,
