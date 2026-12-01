@@ -706,6 +706,7 @@ class BatchStatusHistorySerializer(serializers.ModelSerializer):
 
 
 class BatchSerializer(TenantScopedModelSerializer):
+    lead_count = serializers.IntegerField(read_only=True, default=0)
     schedule_type = serializers.ChoiceField(
         choices=("now", "at", "delay"), write_only=True, required=False
     )
@@ -755,6 +756,7 @@ class BatchSerializer(TenantScopedModelSerializer):
             "sequence_is_auto_generated",
             "reply_to_email",
             "lead_ids",
+            "lead_count",
             "status",
             "scheduled_at",
             "started_at",

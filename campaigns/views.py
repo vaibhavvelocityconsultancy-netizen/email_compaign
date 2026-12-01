@@ -2257,7 +2257,9 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     serializer_class = BatchSerializer
 
     def get_queryset(self):
-        return super().get_queryset().exclude(status=Batch.Status.INACTIVE)
+        return super().get_queryset().exclude(status=Batch.Status.INACTIVE).annotate(
+            lead_count=Count("batch_leads")
+        )
 
     def perform_create(self, serializer):
         batch = serializer.save(tenant_id=self.request.user.tenant_id)
@@ -2421,9 +2423,24 @@ class BatchViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="leads")
     def get_batch_leads(self, request, pk=None):
         batch = self.get_object()
-        leads = batch.batch_leads.all()
-        serializer = BatchLeadSerializer(leads, many=True)
-        return Response(serializer.data)
+        leads = batch.batch_leads.select_related("lead").order_by("pk")
+        unsubscribed = request.query_params.get("unsubscribed")
+        if unsubscribed in {"true", "false"}:
+            leads = leads.filter(unsubscribed=(unsubscribed == "true"))
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+            page_size = min(100, max(1, int(request.query_params.get("page_size", 25))))
+        except (TypeError, ValueError):
+            return Response({"detail": "page and page_size must be integers."}, status=400)
+        total = leads.count()
+        start = (page - 1) * page_size
+        serializer = BatchLeadSerializer(leads[start : start + page_size], many=True)
+        return Response({
+            "count": total,
+            "next": page + 1 if start + page_size < total else None,
+            "previous": page - 1 if page > 1 else None,
+            "results": serializer.data,
+        })
 
     def _send_now(self, batch, template_id=None, enquiry_date=None, batch_lead=None):
         if batch.status not in {
