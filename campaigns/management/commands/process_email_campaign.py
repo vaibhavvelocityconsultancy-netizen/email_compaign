@@ -15,6 +15,7 @@ from django.core.management.base import BaseCommand
 from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.utils.html import format_html
+
 # from django.db import transaction
 from django.utils.html import format_html
 from django.utils import timezone
@@ -58,6 +59,20 @@ from campaigns.unsubscribe import (
 logger = logging.getLogger("email_campaign")
 
 
+def replace_template_variables(content, variables):
+    content = content.replace("&#x20;", " ").replace("&#X20;", " ")
+    normalized_values = {
+        re.sub(r"[\s_-]+", "", str(key)).lower(): str(value or "")
+        for key, value in variables.items()
+    }
+
+    def replace(match):
+        key = re.sub(r"[\s_-]+", "", match.group(1)).lower()
+        return normalized_values.get(key, match.group(0))
+
+    return re.sub(r"{{\s*([^{}]+?)\s*}}", replace, content)
+
+
 def save_to_sent(msg):
     """
     Save sent email to the IMAP Sent folder.
@@ -65,29 +80,18 @@ def save_to_sent(msg):
     """
     try:
         imap = imaplib.IMAP4_SSL(
-            settings.EMAIL_HOST,
-            getattr(settings, "EMAIL_IMAP_PORT", 993)
+            settings.EMAIL_HOST, getattr(settings, "EMAIL_IMAP_PORT", 993)
         )
 
-        imap.login(
-            settings.EMAIL_HOST_USER,
-            settings.EMAIL_HOST_PASSWORD
-        )
+        imap.login(settings.EMAIL_HOST_USER, settings.EMAIL_HOST_PASSWORD)
 
         # Try common Sent folder names
-        for folder in [
-            "Sent",
-            "INBOX.Sent",
-            "Sent Items",
-            "Sent Messages"
-        ]:
+        for folder in ["Sent", "INBOX.Sent", "Sent Items", "Sent Messages"]:
             result = imap.append(
                 folder,
                 "\\Seen",
-                imaplib.Time2Internaldate(
-                    timezone.now().timestamp()
-                ),
-                msg.message().as_bytes()
+                imaplib.Time2Internaldate(timezone.now().timestamp()),
+                msg.message().as_bytes(),
             )
 
             if result[0] == "OK":
@@ -169,12 +173,16 @@ class Command(BaseCommand):
         enquiry_date = kwargs.get("enquiry_date")
         force = kwargs.get("force", False)
         template_override = (
-            MessageTemplate.objects.filter(pk=template_id, channel=Channel.EMAIL).first()
+            MessageTemplate.objects.filter(
+                pk=template_id, channel=Channel.EMAIL
+            ).first()
             if template_id is not None
             else None
         )
         if template_id is not None and template_override is None:
-            self.stdout.write(self.style.ERROR(f"Email template {template_id} does not exist."))
+            self.stdout.write(
+                self.style.ERROR(f"Email template {template_id} does not exist.")
+            )
             return
         batch_id = kwargs.get("batch_id")
         batch_lead_id = kwargs.get("batch_lead_id")
@@ -182,12 +190,16 @@ class Command(BaseCommand):
         enquiry_date = kwargs.get("enquiry_date")
         force = kwargs.get("force", False)
         template_override = (
-            MessageTemplate.objects.filter(pk=template_id, channel=Channel.EMAIL).first()
+            MessageTemplate.objects.filter(
+                pk=template_id, channel=Channel.EMAIL
+            ).first()
             if template_id is not None
             else None
         )
         if template_id is not None and template_override is None:
-            self.stdout.write(self.style.ERROR(f"Email template {template_id} does not exist."))
+            self.stdout.write(
+                self.style.ERROR(f"Email template {template_id} does not exist.")
+            )
             return
 
         # Get active batches
@@ -222,7 +234,9 @@ class Command(BaseCommand):
                         "Skipping batch %s: campaign channel is not email.",
                         batch_id,
                     )
-                    message = f"Batch '{requested_batch.name}' is not an email campaign."
+                    message = (
+                        f"Batch '{requested_batch.name}' is not an email campaign."
+                    )
             else:
                 logger.info("No active email campaigns are due for processing.")
                 message = "No active batches found."
@@ -249,13 +263,13 @@ class Command(BaseCommand):
                         "Skipping batch %s: campaign channel is not email.",
                         batch_id,
                     )
-                    message = f"Batch '{requested_batch.name}' is not an email campaign."
+                    message = (
+                        f"Batch '{requested_batch.name}' is not an email campaign."
+                    )
             else:
                 logger.info("No active email campaigns are due for processing.")
                 message = "No active batches found."
-            self.stdout.write(
-                self.style.WARNING(message)
-            )
+            self.stdout.write(self.style.WARNING(message))
             return
 
         for batch in active_batches:
@@ -265,9 +279,7 @@ class Command(BaseCommand):
             tenant_connection = None
             if mailgun_settings is not None:
                 tenant_connection = EmailBackend(
-                    api_key=decrypt_mailgun_secret(
-                        mailgun_settings.encrypted_api_key
-                    ),
+                    api_key=decrypt_mailgun_secret(mailgun_settings.encrypted_api_key),
                     sender_domain=mailgun_settings.sender_domain,
                 )
             mailgun_settings = TenantMailgunSettings.objects.filter(
@@ -276,16 +288,12 @@ class Command(BaseCommand):
             tenant_connection = None
             if mailgun_settings is not None:
                 tenant_connection = EmailBackend(
-                    api_key=decrypt_mailgun_secret(
-                        mailgun_settings.encrypted_api_key
-                    ),
+                    api_key=decrypt_mailgun_secret(mailgun_settings.encrypted_api_key),
                     sender_domain=mailgun_settings.sender_domain,
                 )
 
             # Get sequence steps
-            steps = list(
-                batch.sequence.steps.all().order_by("step_number")
-            )
+            steps = list(batch.sequence.steps.all().order_by("step_number"))
 
             if not steps:
                 error = f"Batch '{batch.name}' has no sequence steps."
@@ -308,9 +316,7 @@ class Command(BaseCommand):
                     batch.sequence_id,
                 )
                 self.stdout.write(
-                    self.style.WARNING(
-                        f"Batch '{batch.name}' has no sequence steps."
-                    )
+                    self.style.WARNING(f"Batch '{batch.name}' has no sequence steps.")
                 )
                 continue
 
@@ -419,6 +425,24 @@ class Command(BaseCommand):
                         batch_lead.failed = True
                         batch_lead.last_error = "No recipient email is available."
                         batch_lead.save(update_fields=["failed", "last_error"])
+                        failed_step = (
+                            steps[batch_lead.current_step]
+                            if 0 <= batch_lead.current_step < len(steps)
+                            else None
+                        )
+                        EmailLog.objects.create(
+                            batch_lead=batch_lead,
+                            template=failed_step.template if failed_step else None,
+                            step_number=(
+                                failed_step.step_number
+                                if failed_step
+                                else max(1, batch_lead.current_step + 1)
+                            ),
+                            to_email="",
+                            subject=failed_step.template.subject if failed_step else "",
+                            status=EmailLog.Status.FAILED,
+                            error=batch_lead.last_error,
+                        )
                         continue
 
                     if batch_lead.unsubscribed or is_email_suppressed(
@@ -481,9 +505,7 @@ class Command(BaseCommand):
                             len(steps),
                         )
                         batch_lead.completed = True
-                        batch_lead.save(
-                            update_fields=["completed"]
-                        )
+                        batch_lead.save(update_fields=["completed"])
 
                         continue
 
@@ -509,8 +531,7 @@ class Command(BaseCommand):
                                 batch_lead.lead_id,
                             )
                             self.stdout.write(
-                                f"SKIP {batch_lead.email} - "
-                                f"Step 0 already sent"
+                                f"SKIP {batch_lead.email} - " f"Step 0 already sent"
                             )
 
                             continue
@@ -540,7 +561,9 @@ class Command(BaseCommand):
 
                             continue
 
-                        send_after = sequence_send_after(batch_lead.last_email_sent_at, step)
+                        send_after = sequence_send_after(
+                            batch_lead.last_email_sent_at, step
+                        )
 
                     # Not time yet
                     if send_after > now and not force:
@@ -599,6 +622,7 @@ class Command(BaseCommand):
                     )
                     contact_name = lead.contact.name if lead.contact else ""
                     company_details = lead.company.details if lead.company else ""
+                    personal_detail = lead.personal_detail or ""
                     enquiry_for = lead.get_enquiry_for_display()
                     lead_enquiry_date = enquiry_date or (
                         lead.enquiry_date.isoformat() if lead.enquiry_date else ""
@@ -609,6 +633,21 @@ class Command(BaseCommand):
                     lead_enquiry_date = enquiry_date or (
                         lead.enquiry_date.isoformat() if lead.enquiry_date else ""
                     )
+                    template_variables = {
+                        "name": contact_name,
+                        "First Name": contact_name,
+                        "company_name": company_name,
+                        "company_details": company_details,
+                        "personal_detail": personal_detail,
+                        "city": city_name,
+                        "state": state_name,
+                        "country": country_name,
+                        "enquiry_for": enquiry_for,
+                        "enquiry_date": lead_enquiry_date,
+                        "product_name": "Product",
+                        "your_name": "sales team",
+                        **(lead.custom_fields or {}),
+                    }
 
                     # --------------------------------
                     # REPLACE PLACEHOLDERS
@@ -616,84 +655,46 @@ class Command(BaseCommand):
 
                     subject = template.subject
 
-                    subject = subject.replace(
-                        "{{company_name}}",
-                        company_name
-                    )
+                    subject = subject.replace("{{company_name}}", company_name)
                     subject = subject.replace("{{company_details}}", company_details)
+                    subject = subject.replace("{{personal_detail}}", personal_detail)
 
                     subject = subject.replace("{{city}}", city_name)
                     subject = subject.replace("{{state}}", state_name)
                     subject = subject.replace("{{country}}", country_name)
 
-                    subject = subject.replace(
-                        "{{name}}",
-                        contact_name
-                    )
+                    subject = subject.replace("{{name}}", contact_name)
 
-                    subject = subject.replace(
-                        "{{First Name}}",
-                        contact_name
-                    )
+                    subject = subject.replace("{{First Name}}", contact_name)
 
-                    subject = subject.replace(
-                        "{{enquiry_for}}",
-                        enquiry_for
-                    )
-                    subject = subject.replace(
-                        "{{enquiry_date}}",
-                        lead_enquiry_date
-                    )
-                    subject = subject.replace(
-                        "{{enquiry_date}}",
-                        lead_enquiry_date
-                    )
+                    subject = subject.replace("{{enquiry_for}}", enquiry_for)
+                    subject = subject.replace("{{enquiry_date}}", lead_enquiry_date)
+                    subject = replace_template_variables(subject, template_variables)
+                    subject = subject.replace("{{enquiry_date}}", lead_enquiry_date)
 
                     body = template.body
                     inline_body_images = []
 
-                    body = body.replace(
-                        "{{company_name}}",
-                        company_name
-                    )
+                    body = body.replace("{{company_name}}", company_name)
                     body = body.replace("{{company_details}}", company_details)
+                    body = body.replace("{{personal_detail}}", personal_detail)
 
                     body = body.replace("{{city}}", city_name)
                     body = body.replace("{{state}}", state_name)
                     body = body.replace("{{country}}", country_name)
 
-                    body = body.replace(
-                        "{{name}}",
-                        contact_name
-                    )
+                    body = body.replace("{{name}}", contact_name)
 
-                    body = body.replace(
-                        "{{First Name}}",
-                        contact_name
-                    )
+                    body = body.replace("{{First Name}}", contact_name)
 
-                    body = body.replace(
-                        "{{enquiry_for}}",
-                        enquiry_for
-                    )
-                    body = body.replace(
-                        "{{enquiry_date}}",
-                        lead_enquiry_date
-                    )
-                    body = body.replace(
-                        "{{enquiry_date}}",
-                        lead_enquiry_date
-                    )
+                    body = body.replace("{{enquiry_for}}", enquiry_for)
+                    body = body.replace("{{enquiry_date}}", lead_enquiry_date)
+                    body = replace_template_variables(body, template_variables)
+                    body = body.replace("{{enquiry_date}}", lead_enquiry_date)
 
-                    body = body.replace(
-                        "{{product_name}}",
-                        "Product"
-                    )
+                    body = body.replace("{{product_name}}", "Product")
 
-                    body = body.replace(
-                        "{{your_name}}",
-                        "sales team"
-                    )
+                    body = body.replace("{{your_name}}", "sales team")
 
                     def embed_data_image(match):
                         image_type = match.group(3).lower()
@@ -719,10 +720,7 @@ class Command(BaseCommand):
                     )
 
                     # Convert normal text line breaks to HTML
-                    body = body.replace(
-                        "\n",
-                        "<br>"
-                    )
+                    body = body.replace("\n", "<br>")
 
                     # --------------------------------
                     # ADD SIGNATURE
@@ -730,16 +728,12 @@ class Command(BaseCommand):
 
                     if template.signature:
 
-                        signature = template.signature.replace(
-                            "\n",
-                            "<br>"
-                        )
+                        signature = template.signature.replace("\n", "<br>")
 
                         if template.logo:
 
                             body += (
                                 "<br><br>"
-                                
                                 "<table>"
                                 "<tr>"
                                 '<td style="vertical-align:middle;'
@@ -756,28 +750,32 @@ class Command(BaseCommand):
 
                         else:
 
-                            body += (
-                                "<br><br>"
-                               
-                                f"{signature}"
-                            )
+                            body += "<br><br>" f"{signature}"
 
                     unsubscribe_url = get_unsubscribe_url(batch_lead)
                     body += format_html(
                         '<br><br><p style="color:#666;font-size:12px;">'
-                        'If you no longer want to receive these emails, '
+                        "If you no longer want to receive these emails, "
                         '<a href="{}">unsubscribe here</a>.</p>',
                         unsubscribe_url,
                     )
 
                     # Keep emoji transport-safe through email APIs that may
                     # mishandle emoji bytes while preserving normal UTF-8 text.
-                    emoji_pattern = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]\uFE0F?")
+                    emoji_pattern = re.compile(
+                        r"[\U0001F000-\U0001FAFF\u2600-\u27BF]\uFE0F?"
+                    )
                     html_parts = re.split(r"(<[^>]+>)", body)
                     body = "".join(
-                        part if part.startswith("<") else emoji_pattern.sub(
-                            lambda match: "".join(f"&#x{ord(char):X};" for char in match.group(0)),
-                            part,
+                        (
+                            part
+                            if part.startswith("<")
+                            else emoji_pattern.sub(
+                                lambda match: "".join(
+                                    f"&#x{ord(char):X};" for char in match.group(0)
+                                ),
+                                part,
+                            )
                         )
                         for part in html_parts
                     )
@@ -794,9 +792,7 @@ class Command(BaseCommand):
                         mailgun_settings.default_from_email
                         if mailgun_settings is not None
                         else getattr(
-                            settings,
-                            "DEFAULT_FROM_EMAIL",
-                            settings.EMAIL_HOST_USER
+                            settings, "DEFAULT_FROM_EMAIL", settings.EMAIL_HOST_USER
                         )
                     )
 
@@ -824,9 +820,8 @@ class Command(BaseCommand):
                             .values_list("email", flat=True)
                             .first()
                         )
-                    reply_to_email = (
-                        reply_to_email
-                        or getattr(settings, "MAILGUN_REPLY_TO", from_email)
+                    reply_to_email = reply_to_email or getattr(
+                        settings, "MAILGUN_REPLY_TO", from_email
                     )
 
                     msg = EmailMultiAlternatives(
@@ -858,26 +853,16 @@ class Command(BaseCommand):
 
                         msg.mixed_subtype = "related"
 
-                        with open(
-                            template.logo.path,
-                            "rb"
-                        ) as f:
+                        with open(template.logo.path, "rb") as f:
 
-                            logo_img = MIMEImage(
-                                f.read()
-                            )
+                            logo_img = MIMEImage(f.read())
 
-                            logo_img.add_header(
-                                "Content-ID",
-                                "<logo>"
-                            )
+                            logo_img.add_header("Content-ID", "<logo>")
 
                             logo_img.add_header(
                                 "Content-Disposition",
                                 "inline",
-                                filename=os.path.basename(
-                                    template.logo.path
-                                )
+                                filename=os.path.basename(template.logo.path),
                             )
 
                             msg.attach(logo_img)
@@ -888,16 +873,10 @@ class Command(BaseCommand):
 
                     if template.attachment:
 
-                        with open(
-                            template.attachment.path,
-                            "rb"
-                        ) as f:
+                        with open(template.attachment.path, "rb") as f:
 
                             msg.attach(
-                                os.path.basename(
-                                    template.attachment.path
-                                ),
-                                f.read()
+                                os.path.basename(template.attachment.path), f.read()
                             )
 
                     # --------------------------------
@@ -946,7 +925,9 @@ class Command(BaseCommand):
                         raise RuntimeError(
                             "Mailgun accepted the email without returning a provider message ID."
                         )
-                    mailgun_message_id = str(mailgun_message_id).strip().strip("<>").lower()
+                    mailgun_message_id = (
+                        str(mailgun_message_id).strip().strip("<>").lower()
+                    )
 
                     # Save to IMAP Sent
                     save_to_sent(msg)
@@ -991,8 +972,7 @@ class Command(BaseCommand):
 
                     self.stdout.write(
                         self.style.SUCCESS(
-                            f"Sent to {batch_lead.email} - "
-                            f"Step {step.step_number}"
+                            f"Sent to {batch_lead.email} - " f"Step {step.step_number}"
                         )
                     )
                     logger.info(
@@ -1036,9 +1016,7 @@ class Command(BaseCommand):
                         )
 
                     self.stdout.write(
-                        self.style.ERROR(
-                            f"Failed {batch_lead.email}: {e}"
-                        )
+                        self.style.ERROR(f"Failed {batch_lead.email}: {e}")
                     )
 
             batch.refresh_from_db()
