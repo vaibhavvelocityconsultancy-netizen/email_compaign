@@ -18,6 +18,7 @@ from .views import (
     EmailSequenceViewSet,
     EmailSignatureViewSet,
     EmailTemplateViewSet,
+    CustomLeadFieldViewSet,
     LeadCSVImportView,
     LeadBulkUpdateView,
     LeadCategoryListCreateView,
@@ -60,6 +61,7 @@ router.register("countries", CountryViewSet, basename="country")
 router.register("states", StateViewSet, basename="state")
 router.register("cities", CityViewSet, basename="city")
 router.register("email-templates", EmailTemplateViewSet, basename="email-template")
+router.register("custom-lead-fields", CustomLeadFieldViewSet, basename="custom-lead-field")
 router.register("email-signatures", EmailSignatureViewSet, basename="email-signature")
 router.register("email-sequences", EmailSequenceViewSet, basename="email-sequence")
 router.register("sequence-steps", EmailSequenceStepViewSet, basename="sequence-step")

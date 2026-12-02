@@ -56,6 +56,7 @@ from campaigns.serializers import (
     BatchSerializer,
     CitySerializer,
     CompanyContactSerializer,
+    CustomLeadFieldSerializer,
     CompanySerializer,
     CountrySerializer,
     EmailCampaignSettingsSerializer,
@@ -83,6 +84,7 @@ from .models import (
     BackupRecord,
     Channel,
     City,
+    CustomLeadField,
     Company,
     CompanyContact,
     Country,
@@ -686,6 +688,12 @@ class LeadCSVImportView(APIView):
             row_errors = []
             valid_sources = {value for value, _label in Lead.SOURCE_CHOICES}
             valid_statuses = {value for value, _label in Lead.STATUS_CHOICES}
+            custom_field_keys = list(
+                CustomLeadField.objects.filter(
+                    tenant_id=request.user.tenant_id,
+                    include_in_lead_form=True,
+                ).values_list("key", flat=True)
+            )
 
             for row in rows:
                 total_rows += 1
@@ -702,6 +710,11 @@ class LeadCSVImportView(APIView):
                     "company_country": (row.get("company_country") or "India").strip(),
                     "company_gst_number": (row.get("company_gst_number") or "").strip(),
                     "company_details": (row.get("company_details") or "").strip(),
+                    "personal_detail": (row.get("personal_detail") or "").strip(),
+                    "custom_fields": {
+                        key: (row.get(key) or "").strip()
+                        for key in custom_field_keys
+                    },
                     "contact_name": (row.get("contact_name") or "").strip(),
                     "contact_designation": (
                         row.get("contact_designation") or ""
@@ -798,6 +811,7 @@ class LeadSampleDataView(APIView):
             "company_state": "Maharashtra",
             "company_pincode": "400001",
             "company_country": "India",
+            "personal_detail": "Interested in product updates",
             "contact_name": "Aarav Mehta",
             "contact_designation": "Purchase Manager",
             "contact_email": "aarav.mehta@example.com",
@@ -812,6 +826,7 @@ class LeadSampleDataView(APIView):
             "company_state": "Maharashtra",
             "company_pincode": "411001",
             "company_country": "India",
+            "personal_detail": "Prefers email communication",
             "contact_name": "Diya Sharma",
             "contact_designation": "Operations Manager",
             "contact_email": "diya.sharma@example.com",
@@ -826,6 +841,7 @@ class LeadSampleDataView(APIView):
             "company_state": "Gujarat",
             "company_pincode": "380001",
             "company_country": "India",
+            "personal_detail": "Follow up after the trade show",
             "contact_name": "Kabir Patel",
             "contact_designation": "Business Owner",
             "contact_email": "kabir.patel@example.com",
@@ -973,6 +989,7 @@ class LeadBulkUpdateView(APIView):
         "company_country",
         "company_gst_number",
         "company_details",
+        "personal_detail",
         "contact_name",
         "contact_designation",
         "contact_mobile",
@@ -1044,6 +1061,7 @@ class LeadBulkUpdateView(APIView):
                 ),
                 "company_gst_number": company.gst_number if company else "",
                 "company_details": company.details if company else "",
+                "personal_detail": lead.personal_detail,
                 "contact_name": contact.name if contact else lead.name,
                 "contact_designation": contact.designation if contact else "",
                 "contact_mobile": contact.phone if contact else lead.phone,
@@ -2166,6 +2184,11 @@ class EmailTemplateViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
             _campaign_actor_id(self.request),
             template_id,
         )
+
+
+class CustomLeadFieldViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):
+    queryset = CustomLeadField.objects.all()
+    serializer_class = CustomLeadFieldSerializer
 
 
 class EmailSequenceViewSet(TenantScopedViewSetMixin, viewsets.ModelViewSet):

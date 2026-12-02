@@ -192,6 +192,22 @@ class LeadCategory(TenantOwnedModel):
         return self.name
 
 
+class CustomLeadField(TenantOwnedModel):
+    name = models.CharField(max_length=100)
+    key = models.SlugField(max_length=100)
+    include_in_lead_form = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "key"], name="unique_custom_lead_field_key_per_tenant"),
+        ]
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return self.name
+
+
 class Lead(TenantOwnedModel):
     ENQUIRY_FOR_CHOICES = [
         ("LEAD", "Lead"),
@@ -231,6 +247,8 @@ class Lead(TenantOwnedModel):
     email = models.EmailField(blank=True, null=True)
     phone = models.CharField(max_length=20, blank=True, default="")
     whatsapp_opt_in = models.BooleanField(default=False)
+    personal_detail = models.TextField(blank=True, default="")
+    custom_fields = models.JSONField(default=dict, blank=True)
 
     # Basic info
     sr_no = models.AutoField(primary_key=True)

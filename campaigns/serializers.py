@@ -10,6 +10,7 @@ from .models import (
     BatchStatusHistory,
     Channel,
     City,
+    CustomLeadField,
     Company,
     CompanyContact,
     Country,
@@ -177,6 +178,30 @@ class LeadCategorySerializer(TenantScopedModelSerializer):
         return value
 
 
+class CustomLeadFieldSerializer(TenantScopedModelSerializer):
+    class Meta:
+        model = CustomLeadField
+        fields = ["id", "name", "key", "include_in_lead_form", "created_at"]
+        read_only_fields = ["id", "key", "created_at"]
+
+    def validate_name(self, value):
+        words = re.sub(r"[_-]+", " ", value.strip())
+        words = " ".join(words.split())
+        if not words:
+            raise serializers.ValidationError("Enter a variable name.")
+        return words.title()
+
+    def create(self, validated_data):
+        name = validated_data["name"]
+        key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:100]
+        if not key or key in {"name", "first_name", "company_name", "company_details", "personal_detail", "city", "state", "country", "enquiry_for", "enquiry_date", "product_name", "your_name"}:
+            raise serializers.ValidationError({"name": "This name conflicts with a built-in variable."})
+        tenant_id = getattr(getattr(self.context.get("request"), "user", None), "tenant_id", None)
+        if CustomLeadField.objects.filter(tenant_id=tenant_id, key=key).exists():
+            raise serializers.ValidationError({"name": "A variable with this name already exists."})
+        return CustomLeadField.objects.create(key=key, **validated_data)
+
+
 class LeadSerializer(TenantScopedModelSerializer):
     unsubscribed = serializers.SerializerMethodField()
     category = serializers.PrimaryKeyRelatedField(
@@ -241,6 +266,8 @@ class LeadSerializer(TenantScopedModelSerializer):
             "contact_email",
             "category",
             "category_name",
+            "personal_detail",
+            "custom_fields",
             "enquiry_for",
             "enquiry_date",
             "source",
